@@ -83,3 +83,7 @@ the checksum.
 scope/.venv/bin/pip install matplotlib
 cd scope && .venv/bin/python make_diagram.py && .venv/bin/python make_breadboard.py
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
