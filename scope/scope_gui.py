@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""3-phase scope GUI: live view, trigger, RMS / frequency / phase readouts,
+record to CSV, playback from CSV, selectable themes.
+
+Run:  .venv/bin/python scope_gui.py
+Pick "Demo (simulated)" in the port box to try it without hardware.
+"""
+import glob
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+import pyqtgraph as pg
+import serial
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+# ---- Input circuit calibration (per channel: 33k from phase, 10k to 5V, 10k to GND)
+RS = 33_000.0
+RBIAS_PAR = 5_000.0            # 10k || 10k
+GAIN = RBIAS_PAR / (RS + RBIAS_PAR)
+
+# ---- Must match scope.ino
+BAUD = 500000
+SAMPLE_RATE = 2000             # samples per second per channel (SAMPLE_US = 500)
+FRAME = 9                      # 0xA5, seq, 3 x uint16 LE, xor
+
+BUF_SECONDS = 60
+DEMO = "Demo (simulated)"
+REC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
+NAMES = ["Phase A", "Phase B", "Phase C"]
+CHAN = ["A", "B", "C"]
+TRIG_HYST = 0.4                # volts the signal must retreat before a new trigger
+
+THEMES = {
+    "CRT Green": dict(bg="#020b05", panel="#04170a", fg="#6dff8f", dim="#1c5c30",
+                      grid="#1f7a3a", grid_alpha=0.55, glow=True, crt=True,
+                      curves=["#39ff14", "#d6ff3d", "#3dffe0"], font="DejaVu Sans Mono"),
+    "CRT Amber": dict(bg="#0d0700", panel="#170d00", fg="#ffb347", dim="#6b4510",
+                      grid="#8a5a14", grid_alpha=0.55, glow=True, crt=True,
+                      curves=["#ffb000", "#ff6a1a", "#fff06a"], font="DejaVu Sans Mono"),
+    "Dark": dict(bg="#14161a", panel="#1c1f25", fg="#d7dae0", dim="#4a505c",
+                 grid="#3a3f4a", grid_alpha=0.6, glow=False, crt=False,
+                 curves=["#ff5252", "#69f0ae", "#40c4ff"], font="DejaVu Sans"),
+    "Light": dict(bg="#ffffff", panel="#f2f2f2", fg="#222222", dim="#aaaaaa",
+                  grid="#999999", grid_alpha=0.35, glow=False, crt=False,
+                  curves=["#e53935", "#43a047", "#1e88e5"], font="DejaVu Sans"),
+}
+GLOW_LAYERS = [(9, 28), (5, 70), (2.2, 255)]   # (pen width, alpha)
+
+
+# ------------------------------------------------------------------ analysis
+def _crossings(t, s, h):
+    """Times where s rises through 0, only counted after it was below -h and then rose above +h."""
+    state = np.zeros(len(s), dtype=np.int8)
+    state[s > h] = 1
+    state[s < -h] = -1
+    nz = np.flatnonzero(state)
+    if len(nz) < 2:
+        return np.empty(0), np.empty(0, dtype=int)
+    st = state[nz]
+    j = np.flatnonzero((st[:-1] == -1) & (st[1:] == 1))
+    times, idxs = [], []
+    for a, b in zip(nz[j], nz[j + 1]):
+        q = a + int(np.argmax(s[a:b + 1] >= 0))     # first sample at/above zero
+        if q == 0:
+            continue
+        times.append(t[q - 1] + (-s[q - 1]) / (s[q] - s[q - 1]) * (t[q] - t[q - 1]))
+        idxs.append(q)
+    return np.array(times), np.array(idxs, dtype=int)
+
+
+def analyze(t, v):
+    """Per-channel numbers for the visible segment."""
+    out = dict(now=float(v[-1]), pp=float(v.max() - v.min()), rms=None, freq=None, ct=None)
+    if len(v) < 10:
+        return out
+    center = float(v.mean())
+    out["rms"] = float(np.sqrt(np.mean((v - center) ** 2)))
+    if out["pp"] < 0.5:                       # too small to be a real signal
+        return out
+    h = max(0.15, 0.04 * out["pp"])
+    ct, idx = _crossings(t, v - center, h)
+    if len(ct) < 2:
+        return out
+    cyc = v[idx[0]:idx[-1]]                   # whole cycles only
+    center = float(cyc.mean())                # second pass with a better zero
+    ct, idx = _crossings(t, v - center, h)
+    if len(ct) < 2:
+        return out
+    cyc = v[idx[0]:idx[-1]]
+    out["rms"] = float(np.sqrt(np.mean((cyc - cyc.mean()) ** 2)))
+    out["ct"] = ct
+    out["freq"] = (len(ct) - 1) / (ct[-1] - ct[0])
+    return out
+
+
+def phase_angles(an):
+    """Phase of B and C relative to A in degrees (negative = lags). None if unknown.
+
+    Each crossing of B or C is placed inside the cycle of A that contains it, so the
+    result stays correct while the speed changes."""
+    ca = an[0]["ct"]
+    if ca is None or len(ca) < 2:
+        return None
+    res = []
+    for k in (1, 2):
+        cx = an[k]["ct"]
+        if cx is None:
+            return None
+        j = np.searchsorted(ca, cx, "right") - 1
+        ok = (j >= 0) & (j < len(ca) - 1)
+        if not ok.any():
+            return None
+        frac = (cx[ok] - ca[j[ok]]) / (ca[j[ok] + 1] - ca[j[ok]])
+        z = np.exp(2j * np.pi * frac).mean()           # circular mean of lag fraction
+        res.append(-float(np.degrees(np.angle(z))))
+    return res
+
+
+def find_trigger(data, src, level, rising, pre, post, min_t=None):
+    """Index of the newest trigger crossing whose full window is already captured."""
+    t = data[:, 0]
+    v = data[:, src + 1]
+    lo = np.searchsorted(t, t[0] + pre)
+    if min_t is not None:
+        lo = max(lo, np.searchsorted(t, min_t))
+    lo = max(lo, 1)
+    hi = np.searchsorted(t, t[-1] - post, "right")
+    if hi - lo < 1:
+        return None
+    a, b = v[lo - 1:hi - 1], v[lo:hi]
+    if rising:
+        cand = np.where((a < level) & (b >= level))[0] + lo
+    else:
+        cand = np.where((a > level) & (b <= level))[0] + lo
+    for i in cand[::-1]:
+        prev = v[max(0, i - 10):i]
+        if (rising and prev.min() < level - TRIG_HYST) or \
+           (not rising and prev.max() > level + TRIG_HYST):
+            return int(i)
+    return None
+
+
+# ------------------------------------------------------------------ data sources
+class Source:
+    """Ring buffer of (t_s, vA, vB, vC) rows plus an optional recording."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cap = BUF_SECONDS * SAMPLE_RATE
+        self.ring = np.zeros((self.cap, 4))
+        self.n = 0
+        self.rec = None
+        self.rec_n = 0
+        self.stop = False
+        self.error = None
+        self.drops = 0
+
+    def push(self, rows):
+        k = len(rows)
+        if k == 0:
+            return
+        with self.lock:
+            if k > self.cap:
+                rows = rows[-self.cap:]
+                k = self.cap
+            w = self.n % self.cap
+            first = min(k, self.cap - w)
+            self.ring[w:w + first] = rows[:first]
+            if first < k:
+                self.ring[:k - first] = rows[first:]
+            self.n += k
+            if self.rec is not None:
+                self.rec.append(rows.copy())
+                self.rec_n += k
+
+    def snapshot(self, seconds=None):
+        with self.lock:
+            m = min(self.n, self.cap)
+            if seconds is not None:
+                m = min(m, int(seconds * SAMPLE_RATE) + 1)
+            if m == 0:
+                return np.empty((0, 4))
+            return self.ring[np.arange(self.n - m, self.n) % self.cap]
+
+    def start_rec(self):
+        with self.lock:
+            self.rec, self.rec_n = [], 0
+
+    def stop_rec(self):
+        with self.lock:
+            chunks, self.rec, self.rec_n = self.rec or [], None, 0
+        return np.concatenate(chunks) if chunks else np.empty((0, 4))
+
+    def close(self):
+        self.stop = True
+
+
+class SerialReader(Source):
+    def __init__(self, port, vref):
+        super().__init__()
+        self.vref = vref
+        self.ser = serial.Serial(port, BAUD, timeout=1)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def volts(self, counts):
+        return (counts * self.vref / 1023.0 - self.vref / 2) / GAIN
+
+    def _run(self):
+        try:
+            time.sleep(2)                       # Uno resets when the port opens
+            self.ser.reset_input_buffer()
+            buf = bytearray()
+            last_seq = None
+            idx = 0
+            while not self.stop:
+                buf += self.ser.read(max(1, self.ser.in_waiting))
+                i, counts = 0, []
+                while len(buf) - i >= FRAME:
+                    f = buf[i:i + FRAME]
+                    if f[0] == 0xA5 and (f[1] ^ f[2] ^ f[3] ^ f[4] ^ f[5] ^ f[6] ^ f[7]) == f[8]:
+                        if last_seq is not None:
+                            gap = (f[1] - last_seq) & 0xFF
+                            if gap > 1:
+                                self.drops += gap - 1
+                                idx += gap - 1
+                        last_seq = f[1]
+                        counts.append((idx, f[2] | f[3] << 8, f[4] | f[5] << 8, f[6] | f[7] << 8))
+                        idx += 1
+                        i += FRAME
+                    else:
+                        i += 1
+                del buf[:i]
+                if counts:
+                    arr = np.array(counts, dtype=float)
+                    rows = np.empty((len(arr), 4))
+                    rows[:, 0] = arr[:, 0] / SAMPLE_RATE
+                    rows[:, 1:] = self.volts(arr[:, 1:])
+                    self.push(rows)
+        except Exception as e:                  # port unplugged etc.
+            self.error = str(e)
+
+    def close(self):
+        self.stop = True
+        self.thread.join(timeout=1.5)
+        try:
+            self.ser.close()
+        except Exception:
+            pass
+
+
+class DemoReader(Source):
+    """Simulated 2.5 Hz 3-phase generator with a slowly changing amplitude."""
+
+    def __init__(self):
+        super().__init__()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        rng = np.random.default_rng()
+        t0, done = time.time(), 0
+        while not self.stop:
+            want = int((time.time() - t0) * SAMPLE_RATE)
+            if want > done:
+                t = np.arange(done, want) / SAMPLE_RATE
+                amp = 9 * (0.65 + 0.35 * np.sin(2 * np.pi * t / 20))
+                rows = np.empty((len(t), 4))
+                rows[:, 0] = t
+                for k in range(3):
+                    rows[:, k + 1] = amp * np.sin(2 * np.pi * 2.5 * t - k * 2 * np.pi / 3) \
+                        + rng.normal(0, 0.04, len(t))
+                self.push(rows)
+                done = want
+            time.sleep(0.01)
+
+
+# ------------------------------------------------------------------ files
+def save_csv(rows):
+    rows = np.array(rows, dtype=float)
+    rows[:, 0] -= rows[0, 0]
+    os.makedirs(REC_DIR, exist_ok=True)
+    path = os.path.join(REC_DIR, time.strftime("rec_%Y%m%d_%H%M%S.csv"))
+    np.savetxt(path, rows, delimiter=",", header="t_s,vA,vB,vC", comments="",
+               fmt=["%.6f", "%.3f", "%.3f", "%.3f"])
+    return path
+
+
+def load_csv(path):
+    data = np.loadtxt(path, delimiter=",", skiprows=1, ndmin=2)
+    if data.shape[1] != 4:
+        raise ValueError("expected 4 columns: t_s,vA,vB,vC")
+    data[:, 0] -= data[0, 0]
+    return data
+
+
+# ------------------------------------------------------------------ GUI
+class CrtOverlay(QtWidgets.QWidget):
+    """Scanlines + vignette drawn over the plot. Ignores the mouse."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        parent.installEventFilter(self)
+        self.resize(parent.size())
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Type.Resize:
+            self.resize(obj.size())
+        return False
+
+    def paintEvent(self, _):
+        p = QtGui.QPainter(self)
+        w, h = self.width(), self.height()
+        p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 45), 1))
+        for y in range(0, h, 3):
+            p.drawLine(0, y, w, y)
+        g = QtGui.QRadialGradient(w / 2, h / 2, max(w, h) * 0.65)
+        g.setColorAt(0.55, QtGui.QColor(0, 0, 0, 0))
+        g.setColorAt(1.0, QtGui.QColor(0, 0, 0, 150))
+        p.fillRect(self.rect(), QtGui.QBrush(g))
+
+
+def spin(minv, maxv, val, step=None, suffix="", prefix="", dec=2):
+    s = QtWidgets.QDoubleSpinBox()
+    s.setRange(minv, maxv)
+    s.setDecimals(dec)
+    s.setValue(val)
+    if step:
+        s.setSingleStep(step)
+    s.setSuffix(suffix)
+    s.setPrefix(prefix)
+    return s
+
+
+class Window(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("3-Phase Scope")
+        self.resize(1250, 800)
+        self.reader = None
+        self.pb = None             # playback data (N x 4) or None
+        self.pb_pos = 0.0
+        self.pb_playing = False
+        self.pb_last = 0.0
+        self.paused = False
+        self.frozen = None
+        self.last_frame = None
+        self.last_div = None
+        self._title = None
+        self._msg = ("", 0.0)
+
+        # ---- row 1 controls
+        self.port = QtWidgets.QComboBox()
+        self.port.setEditable(True)
+        self.refresh_ports()
+        self.vref = spin(4.0, 5.5, 5.0, suffix=" V ref", dec=3)
+        self.vref.setToolTip("Measure the Uno 5V pin with a multimeter and enter it here")
+        self.btn_conn = QtWidgets.QPushButton("Connect")
+        self.btn_rec = QtWidgets.QPushButton("Record")
+        self.btn_rec.setCheckable(True)
+        self.btn_pause = QtWidgets.QPushButton("Pause")
+        self.btn_pause.setCheckable(True)
+        self.btn_open = QtWidgets.QPushButton("Open recording…")
+        self.btn_live = QtWidgets.QPushButton("Back to live")
+        self.btn_play = QtWidgets.QPushButton("Play")
+        self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.window_s = spin(0.5, 30, 4, suffix=" s / screen")
+        self.yrange = spin(1, 30, 16, prefix="±", suffix=" V")
+        self.theme_box = QtWidgets.QComboBox()
+        self.theme_box.addItems(list(THEMES))
+
+        top = QtWidgets.QHBoxLayout()
+        for w in (self.port, self.btn_conn, self.vref, self.btn_rec, self.btn_pause,
+                  self.btn_open, self.btn_live, self.btn_play, self.window_s,
+                  self.yrange, self.theme_box):
+            top.addWidget(w)
+        top.addStretch()
+
+        # ---- row 2: trigger
+        self.trig_mode = QtWidgets.QComboBox()
+        self.trig_mode.addItems(["Off", "Auto", "Normal"])
+        self.trig_mode.setToolTip("Off: scrolling.  Auto: stable, falls back to scrolling.\n"
+                                  "Normal: stable, holds the last triggered frame.")
+        self.trig_src = QtWidgets.QComboBox()
+        self.trig_src.addItems(["Source A", "Source B", "Source C"])
+        self.trig_edge = QtWidgets.QComboBox()
+        self.trig_edge.addItems(["Rising", "Falling"])
+        self.trig_level = spin(-30, 30, 0.0, step=0.5, suffix=" V", dec=2)
+        self.trig_mode.setCurrentText("Auto")
+        trig = QtWidgets.QHBoxLayout()
+        trig.addWidget(QtWidgets.QLabel("Trigger:"))
+        for w in (self.trig_mode, self.trig_src, self.trig_edge, self.trig_level):
+            trig.addWidget(w)
+        trig.addStretch()
+
+        # ---- plot
+        self.plot = pg.PlotWidget()
+        self.plot.setClipToView(True)
+        self.curves = []
+        self.overlay = CrtOverlay(self.plot)
+        self.zero_line = self.trig_line = None
+
+        # ---- readouts
+        self.readouts = []
+        ro = QtWidgets.QHBoxLayout()
+        for n in NAMES:
+            lab = QtWidgets.QLabel(n)
+            self.readouts.append(lab)
+            ro.addWidget(lab)
+        self.phase_lab = QtWidgets.QLabel("")
+        self.status = QtWidgets.QLabel("Not connected")
+
+        lay = QtWidgets.QVBoxLayout()
+        lay.addLayout(top)
+        lay.addLayout(trig)
+        lay.addWidget(self.plot, 1)
+        lay.addWidget(self.slider)
+        lay.addLayout(ro)
+        lay.addWidget(self.phase_lab)
+        lay.addWidget(self.status)
+        root = QtWidgets.QWidget()
+        root.setLayout(lay)
+        self.setCentralWidget(root)
+
+        # ---- wiring
+        self.btn_conn.clicked.connect(self.toggle_connect)
+        self.btn_rec.clicked.connect(self.toggle_record)
+        self.btn_pause.clicked.connect(self.toggle_pause)
+        self.btn_open.clicked.connect(self.open_recording)
+        self.btn_live.clicked.connect(self.to_live)
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.slider.valueChanged.connect(self.on_slider)
+        self.yrange.valueChanged.connect(self.set_yrange)
+        self.trig_level.valueChanged.connect(self.on_level_spin)
+        self.trig_mode.currentTextChanged.connect(self.on_trig_change)
+        self.trig_src.currentTextChanged.connect(self.on_trig_change)
+        self.trig_edge.currentTextChanged.connect(self.on_trig_change)
+        self.theme_box.currentTextChanged.connect(self.apply_theme)
+        self.settings = QtCore.QSettings("3phasegen", "scope")
+        saved = self.settings.value("theme", "CRT Green")
+        self.theme_box.blockSignals(True)
+        self.theme_box.setCurrentText(saved if saved in THEMES else "CRT Green")
+        self.theme_box.blockSignals(False)
+        self.apply_theme(self.theme_box.currentText())
+        self.set_yrange()
+        self.set_mode_ui()
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(40)
+
+    # ---- theme
+    def apply_theme(self, name):
+        t = THEMES[name]
+        self.theme = t
+        self.settings.setValue("theme", name)
+        fg, dim, bg, panel = t["fg"], t["dim"], t["bg"], t["panel"]
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{ background:{bg}; color:{fg}; font-family:'{t['font']}'; }}
+            QPushButton, QComboBox, QDoubleSpinBox {{
+                background:{panel}; color:{fg}; border:1px solid {dim};
+                border-radius:3px; padding:3px 8px; }}
+            QPushButton:hover {{ border-color:{fg}; }}
+            QPushButton:checked {{ background:{dim}; border-color:{fg}; }}
+            QPushButton:disabled, QDoubleSpinBox:disabled {{ color:{dim}; }}
+            QComboBox QAbstractItemView {{ background:{panel}; color:{fg};
+                selection-background-color:{dim}; }}
+            QSlider::groove:horizontal {{ height:4px; background:{dim}; }}
+            QSlider::handle:horizontal {{ background:{fg}; width:12px; margin:-5px 0;
+                border-radius:6px; }}
+        """)
+        self.plot.setBackground(panel if t["crt"] else bg)
+        self.plot.clear()
+        self.curves = []
+        layers = GLOW_LAYERS if t["glow"] else [(2.2, 255)]
+        for col in t["curves"]:
+            group = []
+            for width, alpha in layers:
+                c = QtGui.QColor(col)
+                c.setAlpha(alpha)
+                group.append(self.plot.plot(pen=pg.mkPen(c, width=width),
+                                            autoDownsample=True, downsampleMethod="peak",
+                                            clipToView=True))
+            self.curves.append(group)
+        pi = self.plot.getPlotItem()
+        pi.showGrid(x=True, y=True, alpha=t["grid_alpha"])
+        for axn in ("left", "bottom"):
+            ax = pi.getAxis(axn)
+            ax.setPen(pg.mkPen(t["grid"], width=1))
+            ax.setTextPen(pg.mkPen(fg))
+        pi.setLabel("left", "Volts", color=fg)
+        pi.setLabel("bottom", "Time (s)", color=fg)
+        self.zero_line = pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen(t["grid"], width=1.5))
+        self.plot.addItem(self.zero_line)
+        self.trig_line = pg.InfiniteLine(
+            pos=self.trig_level.value(), angle=0, movable=True,
+            pen=pg.mkPen(t["fg"], width=1, style=QtCore.Qt.PenStyle.DashLine),
+            hoverPen=pg.mkPen(t["fg"], width=3))
+        self.trig_line.sigPositionChangeFinished.connect(self.on_level_line)
+        self.plot.addItem(self.trig_line)
+        self.trig_line.setVisible(self.trig_mode.currentText() != "Off")
+        self.overlay.setVisible(t["crt"])
+        self.overlay.raise_()
+        for lab, col in zip(self.readouts, t["curves"]):
+            lab.setStyleSheet(f"color:{col}; font: bold 13px '{t['font']}';"
+                              f"background:{panel}; padding:4px; border:1px solid {dim};")
+        self.phase_lab.setStyleSheet(f"color:{fg}; font: bold 13px '{t['font']}';"
+                                     f"background:{panel}; padding:4px; border:1px solid {dim};")
+        self.status.setStyleSheet(f"color:{dim if t['crt'] else fg};")
+        self.last_div = None
+        self._title = None
+        self.last_frame = None
+
+    # ---- helpers
+    def refresh_ports(self):
+        self.port.clear()
+        ports = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+        self.port.addItems(ports + [DEMO])
+
+    def set_yrange(self):
+        y = self.yrange.value()
+        self.plot.setYRange(-y, y, padding=0)
+
+    def on_trig_change(self, *_):
+        self.trig_line.setVisible(self.trig_mode.currentText() != "Off")
+        self.last_frame = None
+
+    def on_level_spin(self, v):
+        self.trig_line.setValue(v)
+
+    def on_level_line(self):
+        self.trig_level.blockSignals(True)
+        self.trig_level.setValue(round(float(self.trig_line.value()), 2))
+        self.trig_level.blockSignals(False)
+
+    def flash(self, text, secs=8):
+        self._msg = (text, time.time() + secs)
+
+    def set_mode_ui(self):
+        playback = self.pb is not None
+        live = self.reader is not None and not playback
+        self.btn_rec.setEnabled(live)
+        self.btn_pause.setEnabled(live)
+        self.btn_live.setEnabled(playback)
+        self.btn_play.setEnabled(playback)
+        self.slider.setVisible(playback)
+        self.vref.setEnabled(self.reader is None)
+
+    # ---- connection
+    def toggle_connect(self):
+        if self.reader:
+            self.disconnect_port()
+            return
+        try:
+            name = self.port.currentText()
+            self.reader = DemoReader() if name == DEMO else SerialReader(name, self.vref.value())
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Cannot connect", str(e))
+            return
+        self.pb = None
+        self.paused, self.frozen = False, None
+        self.btn_pause.setChecked(False)
+        self.btn_pause.setText("Pause")
+        self.btn_conn.setText("Disconnect")
+        self.last_frame = None
+        self.set_mode_ui()
+
+    def disconnect_port(self):
+        if self.reader:
+            if self.btn_rec.isChecked():
+                self.btn_rec.setChecked(False)
+                self.toggle_record()
+            self.reader.close()
+            self.reader = None
+        self.btn_conn.setText("Connect")
+        self.set_mode_ui()
+
+    # ---- record / pause
+    def toggle_record(self):
+        if not self.reader:
+            self.btn_rec.setChecked(False)
+            return
+        if self.btn_rec.isChecked():
+            self.reader.start_rec()
+            self.btn_rec.setText("Stop recording")
+        else:
+            rows = self.reader.stop_rec()
+            self.btn_rec.setText("Record")
+            if len(rows):
+                path = save_csv(rows)
+                self.flash(f"Saved {len(rows)} samples to {path}")
+
+    def toggle_pause(self):
+        self.paused = self.btn_pause.isChecked()
+        self.btn_pause.setText("Resume" if self.paused else "Pause")
+        self.frozen = self.reader.snapshot() if self.paused and self.reader else None
+
+    # ---- playback
+    def open_recording(self):
+        os.makedirs(REC_DIR, exist_ok=True)
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open recording", REC_DIR, "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            data = load_csv(path)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "Cannot open", str(e))
+            return
+        if len(data) < 2:
+            QtWidgets.QMessageBox.warning(self, "Cannot open", "File has no data.")
+            return
+        if self.btn_rec.isChecked():
+            self.btn_rec.setChecked(False)
+            self.toggle_record()
+        self.start_playback(data, os.path.basename(path))
+
+    def start_playback(self, data, name):
+        self.pb = data
+        self.pb_pos = 0.0
+        self.pb_playing = True
+        self.pb_last = time.time()
+        self.last_frame = None
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, int(data[-1, 0] * 100))
+        self.slider.setValue(0)
+        self.slider.blockSignals(False)
+        self.btn_play.setText("Pause")
+        self.pb_name = f"{name}  ({data[-1, 0]:.1f} s, {len(data)} samples)"
+        self.set_mode_ui()
+
+    def to_live(self):
+        self.pb = None
+        self.pb_playing = False
+        self.last_frame = None
+        self.set_mode_ui()
+
+    def toggle_play(self):
+        self.pb_playing = not self.pb_playing
+        self.pb_last = time.time()
+        if self.pb_playing and self.pb_pos >= self.pb[-1, 0]:
+            self.pb_pos = 0.0
+        self.btn_play.setText("Pause" if self.pb_playing else "Play")
+
+    def on_slider(self, v):
+        if self.pb is not None:
+            self.pb_pos = v / 100.0
+            self.pb_last = time.time()
+
+    # ---- drawing
+    def current_data(self, win):
+        """Returns data (N x 4) ending at the 'now' of live or playback, or None."""
+        if self.pb is not None:
+            now = time.time()
+            if self.pb_playing:
+                self.pb_pos += now - self.pb_last
+                end = self.pb[-1, 0]
+                if self.pb_pos >= end:
+                    self.pb_pos = end
+                    self.pb_playing = False
+                    self.btn_play.setText("Play")
+                self.slider.blockSignals(True)
+                self.slider.setValue(int(self.pb_pos * 100))
+                self.slider.blockSignals(False)
+            self.pb_last = now
+            t = self.pb[:, 0]
+            hi = np.searchsorted(t, self.pb_pos, "right")
+            lo = np.searchsorted(t, self.pb_pos - 3 * win - 2)
+            return self.pb[lo:hi]
+        if self.reader:
+            if self.reader.error:
+                msg = self.reader.error
+                self.disconnect_port()
+                self.flash(f"Connection lost: {msg}")
+                return None
+            if self.paused and self.frozen is not None:
+                return self.frozen
+            return self.reader.snapshot(3 * win + 2)
+        return None
+
+    def tick(self):
+        win = self.window_s.value()
+        yr = self.yrange.value()
+        data = self.current_data(win)
+        if data is None or len(data) < 20:
+            self.update_status("")
+            return
+        pre, post = win * 0.1, win * 0.9           # trigger point sits 1 division in
+        t_end = data[-1, 0]
+        mode = self.trig_mode.currentText()
+        src = self.trig_src.currentIndex()
+        level = self.trig_level.value()
+        rising = self.trig_edge.currentText() == "Rising"
+
+        frame, tstate = None, ""
+        if mode != "Off":
+            min_t = t_end - post - max(win, 1.0) if mode == "Auto" else None
+            i = find_trigger(data, src, level, rising, pre, post, min_t)
+            if i is not None:
+                t0 = data[i, 0]
+                lo = np.searchsorted(data[:, 0], t0 - pre)
+                hi = np.searchsorted(data[:, 0], t0 + post, "right")
+                seg = data[lo:hi]
+                frame = (seg[:, 0] - t0, seg, (-pre, post))
+                tstate = "TRIG'D"
+            elif mode == "Normal":
+                frame = self.last_frame
+                tstate = "WAITING"
+            else:
+                tstate = "AUTO"
+        if frame is None and not (mode == "Normal" and tstate == "WAITING"):
+            lo = np.searchsorted(data[:, 0], t_end - win)
+            seg = data[lo:]
+            frame = (seg[:, 0], seg, (t_end - win, t_end))
+        if frame is None:                           # Normal mode, nothing triggered yet
+            self.update_title(win, yr, mode, src, rising, level, tstate)
+            self.update_status(tstate)
+            return
+        self.last_frame = frame
+
+        x, seg, xr = frame
+        if len(seg) < 2:
+            return
+        for k, group in enumerate(self.curves):
+            for cv in group:
+                cv.setData(x, seg[:, k + 1])
+        self.plot.setXRange(*xr, padding=0)
+        self.update_title(win, yr, mode, src, rising, level, tstate)
+
+        an = [analyze(x, seg[:, k + 1]) for k in range(3)]
+        for k, lab in enumerate(self.readouts):
+            a = an[k]
+            rms = f"{a['rms']:6.2f} V" if a["rms"] is not None else "    -- V"
+            fq = f"{a['freq']:6.2f} Hz" if a["freq"] else "    -- Hz"
+            lab.setText(f"{NAMES[k]}\nnow  {a['now']:+7.2f} V\npp   {a['pp']:7.2f} V\n"
+                        f"rms  {rms}\nfreq {fq}")
+        ph = phase_angles(an)
+        if ph is None:
+            self.phase_lab.setText("Phase vs A:   --   (needs a clear signal on all three channels)")
+        else:
+            seq = "ABC" if ph[0] < 0 else "ACB"
+            self.phase_lab.setText(
+                f"Phase vs A:   B {ph[0]:+7.1f}°    C {ph[1]:+7.1f}°    sequence {seq}"
+                f"    (ideal 3-phase: B -120°, C +120°)")
+        self.update_status(tstate)
+
+    def update_title(self, win, yr, mode, src, rising, level, tstate):
+        txt = f"{win / 10:g} s/div     {yr / 4:g} V/div"
+        if mode != "Off":
+            txt += f"     TRIG {mode} {CHAN[src]} {'↑' if rising else '↓'} {level:g} V  {tstate}"
+        if txt == self._title and self.last_div == (win, yr):
+            return
+        self._title = txt
+        pi = self.plot.getPlotItem()
+        if self.last_div != (win, yr):
+            self.last_div = (win, yr)
+            pi.getAxis("bottom").setTickSpacing(win / 10, win / 50)
+            pi.getAxis("left").setTickSpacing(yr / 4, yr / 20)
+        pi.setTitle(txt, color=self.theme["fg"], size="10pt")
+
+    def update_status(self, _tstate):
+        if self._msg[0] and time.time() < self._msg[1]:
+            self.status.setText(self._msg[0])
+            return
+        if self.pb is not None:
+            self.status.setText(f"Playback: {self.pb_name}")
+        elif self.reader:
+            s = "Demo" if isinstance(self.reader, DemoReader) else "Live"
+            if self.paused:
+                s += " (paused)"
+            if self.reader.drops:
+                s += f"   dropped frames: {self.reader.drops}"
+            if self.btn_rec.isChecked():
+                s += f"   ● REC {self.reader.rec_n} samples"
+            self.status.setText(s)
+        else:
+            self.status.setText("Not connected")
+
+    def closeEvent(self, e):
+        self.disconnect_port()
+        e.accept()
+
+
+def main():
+    app = QtWidgets.QApplication(sys.argv)
+    w = Window()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
