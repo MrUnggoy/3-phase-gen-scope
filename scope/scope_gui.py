@@ -28,6 +28,9 @@ SAMPLE_RATE = 2000             # samples per second per channel (SAMPLE_US = 500
 FRAME = 9                      # 0xA5, seq, 3 x uint16 LE, xor
 
 BUF_SECONDS = 60
+TB_STEPS = [0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0]   # auto timebase screen widths (s)
+TB_TARGET_CYCLES = 4          # auto timebase aims for about this many waves on screen
+TB_KEEP = (2.5, 10)           # ...and keeps the current width while it shows this many
 DIAG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diag.log")
 DEMO = "Demo (simulated)"
 REC_DIR = os.environ.get("SCOPE_REC_DIR") or os.path.join(
@@ -402,14 +405,20 @@ class Window(QtWidgets.QMainWindow):
         self.btn_live = QtWidgets.QPushButton("Back to live")
         self.btn_play = QtWidgets.QPushButton("Play")
         self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.window_s = spin(0.1, 30, 1, suffix=" s / screen")
+        self.window_s = spin(0.01, 30, 1, suffix=" s / screen", dec=3)
+        self.auto_tb = QtWidgets.QCheckBox("Auto timebase")
+        self.auto_tb.setChecked(True)
+        self.auto_tb.setToolTip("Pick the screen width from the measured frequency\n"
+                                "so about 4 waves are visible at any speed")
+        self.auto_tb.toggled.connect(lambda on: self.window_s.setEnabled(not on))
+        self.window_s.setEnabled(False)
         self.yrange = spin(1, 30, 16, prefix="±", suffix=" V")
         self.theme_box = QtWidgets.QComboBox()
         self.theme_box.addItems(list(THEMES))
 
         top = QtWidgets.QHBoxLayout()
         for w in (self.port, self.btn_conn, self.vref, self.btn_rec, self.btn_pause,
-                  self.btn_open, self.btn_live, self.btn_play, self.window_s,
+                  self.btn_open, self.btn_live, self.btn_play, self.auto_tb, self.window_s,
                   self.yrange, self.theme_box):
             top.addWidget(w)
         top.addStretch()
@@ -484,7 +493,7 @@ class Window(QtWidgets.QMainWindow):
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(33)
+        self.timer.start(20)
 
     # ---- theme
     def apply_theme(self, name):
@@ -782,7 +791,7 @@ class Window(QtWidgets.QMainWindow):
                 self.tier_t, self.last_up, self.good_since, self.cost_ema = now, now, None, 0.0
         else:
             self.good_since = None
-        self.timer.setInterval(max(33, int(self.cost_ema * 1.4)))
+        self.timer.setInterval(max(20, int(self.cost_ema * 1.4)))
 
     def _tick(self):
         win = self.window_s.value()
@@ -791,6 +800,8 @@ class Window(QtWidgets.QMainWindow):
         if data is None or len(data) < 20:
             self.update_status("")
             return False
+        if self.auto_tb.isChecked():
+            win = self.auto_timebase(data, win)
         pre, post = win * 0.1, win * 0.9           # trigger point sits 1 division in
         t_end = data[-1, 0]
         mode = self.trig_mode.currentText()
@@ -857,8 +868,26 @@ class Window(QtWidgets.QMainWindow):
         self.update_status(tstate)
         return True
 
+    def auto_timebase(self, data, win):
+        """Choose a screen width from the frequency of the trigger source channel."""
+        t_end = data[-1, 0]
+        lo = np.searchsorted(data[:, 0], t_end - 2.0)
+        seg = data[lo:]
+        f = analyze(seg[:, 0], seg[:, self.trig_src.currentIndex() + 1])["freq"]
+        if not f:
+            return win                                   # not spinning: keep the current width
+        if win in TB_STEPS and TB_KEEP[0] <= f * win <= TB_KEEP[1]:
+            return win
+        new = next((w for w in TB_STEPS if f * w >= TB_TARGET_CYCLES), TB_STEPS[-1])
+        if new != win:
+            self.window_s.setValue(new)
+            self.last_frame = None
+        return new
+
     def update_title(self, win, yr, mode, src, rising, level, tstate):
-        txt = f"{win / 10:g} s/div     {yr / 4:g} V/div"
+        div = win / 10
+        tdiv = f"{div * 1000:g} ms/div" if div < 1 else f"{div:g} s/div"
+        txt = f"{tdiv}     {yr / 4:g} V/div"
         if mode != "Off":
             txt += f"     TRIG {mode} {CHAN[src]} {'↑' if rising else '↓'} {level:g} V  {tstate}"
         if txt == self._title and self.last_div == (win, yr):
