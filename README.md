@@ -9,12 +9,28 @@ them over USB. A PC app shows the live waveforms, measures them, and records and
 ## Features
 
 - Live 3-trace display, 2000 samples/s per channel
-- Trigger (Auto / Normal, source A/B/C, rising/falling, draggable level line)
+- Static triggered display like a bench scope (Auto / Normal, source A/B/C, rising/falling, draggable level line), plus a scrolling Roll mode
+- Auto timebase that keeps about 4 waves on screen at any generator speed
 - Per-phase readouts: instantaneous voltage, peak-to-peak, RMS, frequency
 - Phase angle of B and C relative to A, and phase sequence (ABC or ACB)
 - Record to CSV, open a recording and play it back with a scrub slider
 - Themes: CRT Green, CRT Amber, Dark, Light
 - Built-in "Demo (simulated)" source so you can try it without hardware
+
+## Parts list
+
+| Part | Qty | Where to buy |
+|---|---|---|
+| Arduino Uno R3 (with USB-B cable) | 1 | [Arduino Store (official)](https://store.arduino.cc/products/arduino-uno-rev3) · [Amazon](https://www.amazon.com/dp/B008GRTSV6) |
+| CrocSee micro 3-phase AC hand generator | 1 | [Amazon](https://www.amazon.com/dp/B0722Z4PX5) |
+| 33k ohm resistor, 1/4 W | 3 | [Amazon](https://www.amazon.com/s?k=33k+ohm+resistor+1%2F4+watt) |
+| 10k ohm resistor, 1/4 W | 6 | [Amazon](https://www.amazon.com/s?k=10k+ohm+resistor+1%2F4+watt) |
+| Half-size breadboard (30 columns) | 1 | [Amazon](https://www.amazon.com/s?k=half+size+breadboard+400+point) |
+| Male-to-male jumper wires | ~11 | [Amazon](https://www.amazon.com/s?k=male+to+male+jumper+wires+breadboard) |
+
+A 1/4 W resistor assortment kit covers both values and is usually cheaper than buying them
+separately ([Amazon](https://www.amazon.com/s?k=1%2F4+watt+resistor+assortment+kit)).
+A multimeter is handy for measuring the Uno's 5V pin to calibrate the "V ref" setting.
 
 ## Hardware
 
@@ -83,6 +99,11 @@ the checksum.
 scope/.venv/bin/pip install matplotlib
 cd scope && .venv/bin/python make_diagram.py && .venv/bin/python make_breadboard.py
 ```
+
+## Credits
+
+Built with [Kiro](https://kiro.dev), an agentic AI development environment, which wrote the
+firmware, GUI and wiring diagrams.
 
 ## License
 
