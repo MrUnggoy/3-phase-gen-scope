@@ -29,7 +29,8 @@ FRAME = 9                      # 0xA5, seq, 3 x uint16 LE, xor
 
 BUF_SECONDS = 60
 DEMO = "Demo (simulated)"
-REC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
+REC_DIR = os.environ.get("SCOPE_REC_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "recordings")   # SCOPE_REC_DIR is for tests
 NAMES = ["Phase A", "Phase B", "Phase C"]
 CHAN = ["A", "B", "C"]
 AUTO_ROLL_ABOVE_S = 2.0       # Auto trigger scrolls instead when the screen is longer than this
