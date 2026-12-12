@@ -23,14 +23,33 @@ them over USB. A PC app shows the live waveforms, measures them, and records and
 |---|---|---|
 | Arduino Uno R3 (with USB-B cable) | 1 | See [Arduino Uno options](#arduino-uno-options) below |
 | CrocSee micro 3-phase AC hand generator | 1 | [Amazon](https://www.amazon.com/dp/B0722Z4PX5) |
-| 33k ohm resistor (see spec below) | 3 | [Chanzon 33k, 100 pack, Amazon](https://www.amazon.com/dp/B08QRKQLLH) |
-| 10k ohm resistor (see spec below) | 6 | [Chanzon 10k, 100 pack, Amazon](https://www.amazon.com/dp/B08QRJZ82J) |
+| 33k ohm resistor (see spec below) | 3 | See [Resistors](#resistors) below |
+| 10k ohm resistor (see spec below) | 6 | See [Resistors](#resistors) below |
 | Half-size breadboard, 400 tie points, with power rails | 1 | See [Breadboard and jumper wires](#breadboard-and-jumper-wires) below |
 | Male-to-male jumper wires | ~11 | See [Breadboard and jumper wires](#breadboard-and-jumper-wires) below |
 
 A multimeter is handy for measuring the Uno's 5V pin to calibrate the "V ref" setting.
 
-### Resistor spec
+### Resistors
+
+**Easiest: a variety pack.** A 1/4 W, 1% metal film assortment kit costs about $10 to $15 and
+covers this project plus many future ones. Check that the kit lists both 10k and 33k, because many
+popular kits (including the ELEGOO 17-value kit) skip 33k. These two include both:
+
+- [LuminologyPro 1000-piece kit, 25 values](https://www.amazon.com/dp/B0F4P352BB)
+- [Avelis 1050-piece kit, 30 values](https://www.amazon.com/dp/B0FNRD8B3X)
+
+**Single values:**
+
+| Value | Amazon (100 pack) | DigiKey | Mouser |
+|---|---|---|---|
+| 10k | [Chanzon 10k](https://www.amazon.com/dp/B08QRJZ82J) | [Yageo MFR-25FBF52-10K](https://www.digikey.com/en/products/detail/yageo/MFR-25FBF52-10K/13219) | [Yageo MFR-25FBF52-10K](https://www.mouser.com/ProductDetail/YAGEO/MFR-25FBF52-10K) |
+| 33k | [Chanzon 33k](https://www.amazon.com/dp/B08QRKQLLH) | [Yageo MFR-25FBF52-33K](https://www.digikey.com/en/products/detail/yageo/MFR-25FBF52-33K/9138137) | [Yageo MFR-25FBF52-33K](https://www.mouser.com/ProductDetail/YAGEO/MFR-25FBF52-33K) |
+
+DigiKey and Mouser sell these one at a time (a few cents each, but shipping is extra).
+The Yageo MFR-25 parts are a standard, well-documented 1/4 W 1% metal film resistor.
+
+**Spec:**
 
 | Value | Color bands (5-band, 1%) | Qty | Type |
 |---|---|---|---|
