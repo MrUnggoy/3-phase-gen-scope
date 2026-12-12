@@ -216,12 +216,18 @@ class SerialReader(Source):
             buf = bytearray()
             last_seq = None
             idx = 0
+            warm = 30                           # ignore stale frames right after the reset
             while not self.stop:
                 buf += self.ser.read(max(1, self.ser.in_waiting))
                 i, counts = 0, []
                 while len(buf) - i >= FRAME:
                     f = buf[i:i + FRAME]
                     if f[0] == 0xA5 and (f[1] ^ f[2] ^ f[3] ^ f[4] ^ f[5] ^ f[6] ^ f[7]) == f[8]:
+                        if warm > 0:
+                            warm -= 1
+                            last_seq = f[1]
+                            i += FRAME
+                            continue
                         if last_seq is not None:
                             gap = (f[1] - last_seq) & 0xFF
                             if gap > 1:
