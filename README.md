@@ -23,14 +23,44 @@ them over USB. A PC app shows the live waveforms, measures them, and records and
 |---|---|---|
 | Arduino Uno R3 (with USB-B cable) | 1 | See [Arduino Uno options](#arduino-uno-options) below |
 | CrocSee micro 3-phase AC hand generator | 1 | [Amazon](https://www.amazon.com/dp/B0722Z4PX5) |
-| 33k ohm resistor, 1/4 W | 3 | [Amazon](https://www.amazon.com/s?k=33k+ohm+resistor+1%2F4+watt) |
-| 10k ohm resistor, 1/4 W | 6 | [Amazon](https://www.amazon.com/s?k=10k+ohm+resistor+1%2F4+watt) |
-| Half-size breadboard (30 columns) | 1 | [Amazon](https://www.amazon.com/s?k=half+size+breadboard+400+point) |
-| Male-to-male jumper wires | ~11 | [Amazon](https://www.amazon.com/s?k=male+to+male+jumper+wires+breadboard) |
+| 33k ohm resistor (see spec below) | 3 | [Chanzon 33k, 100 pack, Amazon](https://www.amazon.com/dp/B08QRKQLLH) |
+| 10k ohm resistor (see spec below) | 6 | [Chanzon 10k, 100 pack, Amazon](https://www.amazon.com/dp/B08QRJZ82J) |
+| Half-size breadboard, 400 tie points, with power rails | 1 | See [Breadboard and jumper wires](#breadboard-and-jumper-wires) below |
+| Male-to-male jumper wires | ~11 | See [Breadboard and jumper wires](#breadboard-and-jumper-wires) below |
 
-A 1/4 W resistor assortment kit covers both values and is usually cheaper than buying them
-separately ([Amazon](https://www.amazon.com/s?k=1%2F4+watt+resistor+assortment+kit)).
 A multimeter is handy for measuring the Uno's 5V pin to calibrate the "V ref" setting.
+
+### Resistor spec
+
+| Value | Color bands (5-band, 1%) | Qty | Type |
+|---|---|---|---|
+| 33k ohm (33,000 ohm) | orange, orange, black, red, brown | 3 | 1/4 W, ±1%, metal film, axial through-hole |
+| 10k ohm (10,000 ohm) | brown, black, black, red, brown | 6 | 1/4 W, ±1%, metal film, axial through-hole |
+
+- **±1% metal film** is recommended. The three channels only read the same when their resistors
+  match, and 1% parts keep the error to a few percent. Common 5% carbon film parts work, but the
+  voltage readings can be off by up to about 10%.
+- **1/4 W is plenty.** At 12 V AC, each resistor dissipates well under 0.01 W.
+- If you only have a nearby value for the 33k (30k to 39k), it works too. Set `RS` at the top of
+  `scope/scope_gui.py` to the value you used.
+
+### Breadboard and jumper wires
+
+You need a half-size (400 tie point) breadboard with power rails on both sides, plus some
+male-to-male jumper wires. Pick one of these:
+
+- **All-in-one kit:** [Adafruit half-size breadboard + jumper wire kit](https://www.adafruit.com/product/3314).
+  It includes Adafruit's premium breadboard and an assortment of pre-cut, pre-bent jumper wires.
+  You still need about 5 longer flexible wires to reach from the Uno to the breadboard
+  (A0, A1, A2, 5V and GND). Any male-to-male jumpers, such as the ELEGOO set below, work.
+- **Separate parts on Amazon:**
+  - [BusBoard BB400 half-size breadboard](https://www.amazon.com/dp/B0040Z1ERO), a well-built
+    breadboard with firm contacts and 4 power rails.
+  - [ELEGOO 120-piece jumper wire set](https://www.amazon.com/dp/B01EV70C78), which has 40
+    male-to-male wires plus male-to-female and female-to-female.
+
+Cheap no-name breadboards often have loose contacts, which make the traces noisy or drop out.
+If you see random spikes, reseat the wires or try another board.
 
 ### Arduino Uno options
 
