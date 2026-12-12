@@ -155,6 +155,36 @@ On Linux your user must be in the `dialout` group to open the serial port
 
 `SAMPLE_RATE` and `BAUD` in `scope_gui.py` must match `SAMPLE_US` and `BAUD` in `scope.ino`.
 
+## Using Kiro to program the Arduino
+
+This project was built with [Kiro](https://kiro.dev), an AI agent that can run commands on your
+computer. Instead of typing the setup commands above, you can ask Kiro to do them.
+
+1. Install Kiro from [kiro.dev](https://kiro.dev). Kiro IDE is a desktop app, and Kiro CLI runs in
+   a terminal.
+2. Clone this repo and open its folder in Kiro:
+   ```
+   git clone https://github.com/MrUnggoy/3-phase-gen-scope.git
+   ```
+3. Plug the Uno in with USB.
+4. Ask Kiro in the chat, in plain language. For example:
+   - "Check if my Arduino Uno is connected and which port it's on."
+   - "Install arduino-cli and the AVR core, then compile and upload scope/scope.ino to my Uno."
+   - "Set up the Python virtual environment from requirements.txt and start the scope GUI."
+   - "Read 5 seconds of data from the Uno and tell me if all three channels read about 0 V."
+   - "Change the sample rate to 1000 samples per second in both the firmware and the GUI, then re-upload."
+
+You can see each command Kiro runs in the chat. Some steps still need you:
+
+- **Installing system packages** (`sudo apt install ...`) needs your password, so Kiro will give
+  you the command to run.
+- **Serial port access on Linux:** run `sudo usermod -aG dialout $USER`, then log out and back in.
+- **Close the scope GUI before uploading.** The GUI holds the serial port, and the upload fails
+  while it's open.
+
+If you change the resistor values, the sample rate or the wiring, tell Kiro what you changed.
+It can update both `scope.ino` and `scope_gui.py` so they still match.
+
 ## Usage
 
 1. Pick the serial port and click Connect. The Uno resets for about 2 seconds.
