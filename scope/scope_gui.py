@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 
 import numpy as np
 import pyqtgraph as pg
@@ -32,6 +33,8 @@ REC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
 NAMES = ["Phase A", "Phase B", "Phase C"]
 CHAN = ["A", "B", "C"]
 AUTO_ROLL_ABOVE_S = 2.0       # Auto trigger scrolls instead when the screen is longer than this
+TIER_DOWN_MS = 24             # drop drawing quality when a frame costs more than this
+TIER_UP_MS = {1: 10.0, 2: 4.0}  # try a better tier when frames are this cheap
 MAX_POINTS = 1500             # points drawn per trace
 TRIG_HYST = 0.4                # volts the signal must retreat before a new trigger
 
@@ -371,6 +374,10 @@ class Window(QtWidgets.QMainWindow):
         self.last_div = None
         self._title = None
         self._msg = ("", 0.0)
+        self.tier, self.cost_ema = 0, 0.0
+        self.tier_t = self.last_up = 0.0
+        self.up_wait, self.good_since = 4.0, None
+        self.core_pens = []
 
         # ---- row 1 controls
         self.port = QtWidgets.QComboBox()
@@ -493,7 +500,7 @@ class Window(QtWidgets.QMainWindow):
         """)
         self.plot.setBackground(panel if t["crt"] else bg)
         self.plot.clear()
-        self.curves = []
+        self.curves, self.core_pens = [], []
         layers = GLOW_LAYERS if t["glow"] else [(2.2, 255)]
         for col in t["curves"]:
             group = []
@@ -502,6 +509,8 @@ class Window(QtWidgets.QMainWindow):
                 c.setAlpha(alpha)
                 group.append(self.plot.plot(pen=pg.mkPen(c, width=width)))
             self.curves.append(group)
+            self.core_pens.append((pg.mkPen(col, width=layers[-1][0]), pg.mkPen(col, width=1)))
+        self.tier, self.cost_ema, self.good_since = 0, 0.0, None
         pi = self.plot.getPlotItem()
         pi.showGrid(x=True, y=True, alpha=t["grid_alpha"])
         for axn in ("left", "bottom"):
@@ -699,12 +708,52 @@ class Window(QtWidgets.QMainWindow):
         return None
 
     def tick(self):
+        try:
+            t0 = time.perf_counter()
+            if self._tick():
+                self.plot.viewport().repaint()          # paint now so we can time it
+                self.adapt((time.perf_counter() - t0) * 1000)
+        except Exception as e:                          # never let the display die silently
+            traceback.print_exc()
+            self.flash(f"Display error: {e!r}", 5)
+
+    # ---- adaptive drawing quality
+    # tier 0: glow + 2.2 px line, tier 1: no glow, tier 2: thin 1 px line.
+    # Wide pens are slow to draw when the waves are dense (fast generator speeds).
+    def set_tier(self, n):
+        self.tier = n
+        for group, (full, thin) in zip(self.curves, self.core_pens):
+            for k, cv in enumerate(group):
+                if k < len(group) - 1:
+                    cv.setVisible(n == 0)
+                else:
+                    cv.setPen(thin if n == 2 else full)
+
+    def adapt(self, cost_ms):
+        now = time.time()
+        self.cost_ema = cost_ms if self.cost_ema == 0 else 0.7 * self.cost_ema + 0.3 * cost_ms
+        if self.cost_ema > TIER_DOWN_MS and self.tier < 2 and now - self.tier_t > 0.7:
+            if now - self.last_up < 3:                  # we just upgraded and it was too slow
+                self.up_wait = min(self.up_wait * 2, 60)
+            self.set_tier(self.tier + 1)
+            self.tier_t, self.good_since, self.cost_ema = now, None, 0.0
+        elif self.tier > 0 and self.cost_ema < TIER_UP_MS[self.tier]:
+            if self.good_since is None:
+                self.good_since = now
+            elif now - self.good_since > self.up_wait:
+                self.set_tier(self.tier - 1)
+                self.tier_t, self.last_up, self.good_since, self.cost_ema = now, now, None, 0.0
+        else:
+            self.good_since = None
+        self.timer.setInterval(max(33, int(self.cost_ema * 1.4)))
+
+    def _tick(self):
         win = self.window_s.value()
         yr = self.yrange.value()
         data = self.current_data(win)
         if data is None or len(data) < 20:
             self.update_status("")
-            return
+            return False
         pre, post = win * 0.1, win * 0.9           # trigger point sits 1 division in
         t_end = data[-1, 0]
         mode = self.trig_mode.currentText()
@@ -738,12 +787,12 @@ class Window(QtWidgets.QMainWindow):
         if frame is None:                           # Normal mode, nothing triggered yet
             self.update_title(win, yr, mode, src, rising, level, tstate)
             self.update_status(tstate)
-            return
+            return False
         self.last_frame = frame
 
         x, seg, xr = frame
         if len(seg) < 2:
-            return
+            return False
         step = max(1, len(x) // MAX_POINTS)           # keep drawing cheap on long windows
         xd = x[::step]
         for k, group in enumerate(self.curves):
@@ -769,6 +818,7 @@ class Window(QtWidgets.QMainWindow):
                 f"Phase vs A:   B {ph[0]:+7.1f}°    C {ph[1]:+7.1f}°    sequence {seq}"
                 f"    (ideal 3-phase: B -120°, C +120°)")
         self.update_status(tstate)
+        return True
 
     def update_title(self, win, yr, mode, src, rising, level, tstate):
         txt = f"{win / 10:g} s/div     {yr / 4:g} V/div"
