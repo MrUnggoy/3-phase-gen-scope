@@ -31,6 +31,8 @@ DEMO = "Demo (simulated)"
 REC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings")
 NAMES = ["Phase A", "Phase B", "Phase C"]
 CHAN = ["A", "B", "C"]
+AUTO_ROLL_ABOVE_S = 2.0       # Auto trigger scrolls instead when the screen is longer than this
+MAX_POINTS = 1500             # points drawn per trace
 TRIG_HYST = 0.4                # volts the signal must retreat before a new trigger
 
 THEMES = {
@@ -47,7 +49,7 @@ THEMES = {
                   grid="#999999", grid_alpha=0.35, glow=False, crt=False,
                   curves=["#e53935", "#43a047", "#1e88e5"], font="DejaVu Sans"),
 }
-GLOW_LAYERS = [(9, 28), (5, 70), (2.2, 255)]   # (pen width, alpha)
+GLOW_LAYERS = [(6, 45), (2.2, 255)]   # (pen width, alpha)
 
 
 # ------------------------------------------------------------------ analysis
@@ -305,29 +307,40 @@ def load_csv(path):
 
 # ------------------------------------------------------------------ GUI
 class CrtOverlay(QtWidgets.QWidget):
-    """Scanlines + vignette drawn over the plot. Ignores the mouse."""
+    """Scanlines + vignette over the plot. Drawn once per resize into a cached pixmap."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.pix = None
         parent.installEventFilter(self)
         self.resize(parent.size())
 
     def eventFilter(self, obj, ev):
         if ev.type() == QtCore.QEvent.Type.Resize:
             self.resize(obj.size())
+            self.pix = None
         return False
 
-    def paintEvent(self, _):
-        p = QtGui.QPainter(self)
-        w, h = self.width(), self.height()
+    def build(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        pix = QtGui.QPixmap(w, h)
+        pix.fill(QtCore.Qt.GlobalColor.transparent)
+        p = QtGui.QPainter(pix)
         p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 45), 1))
         for y in range(0, h, 3):
             p.drawLine(0, y, w, y)
         g = QtGui.QRadialGradient(w / 2, h / 2, max(w, h) * 0.65)
         g.setColorAt(0.55, QtGui.QColor(0, 0, 0, 0))
         g.setColorAt(1.0, QtGui.QColor(0, 0, 0, 150))
-        p.fillRect(self.rect(), QtGui.QBrush(g))
+        p.fillRect(pix.rect(), QtGui.QBrush(g))
+        p.end()
+        self.pix = pix
+
+    def paintEvent(self, _):
+        if self.pix is None or self.pix.size() != self.size():
+            self.build()
+        QtGui.QPainter(self).drawPixmap(0, 0, self.pix)
 
 
 def spin(minv, maxv, val, step=None, suffix="", prefix="", dec=2):
@@ -374,7 +387,7 @@ class Window(QtWidgets.QMainWindow):
         self.btn_live = QtWidgets.QPushButton("Back to live")
         self.btn_play = QtWidgets.QPushButton("Play")
         self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.window_s = spin(0.5, 30, 4, suffix=" s / screen")
+        self.window_s = spin(0.1, 30, 1, suffix=" s / screen")
         self.yrange = spin(1, 30, 16, prefix="±", suffix=" V")
         self.theme_box = QtWidgets.QComboBox()
         self.theme_box.addItems(list(THEMES))
@@ -405,7 +418,6 @@ class Window(QtWidgets.QMainWindow):
 
         # ---- plot
         self.plot = pg.PlotWidget()
-        self.plot.setClipToView(True)
         self.curves = []
         self.overlay = CrtOverlay(self.plot)
         self.zero_line = self.trig_line = None
@@ -457,7 +469,7 @@ class Window(QtWidgets.QMainWindow):
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(40)
+        self.timer.start(33)
 
     # ---- theme
     def apply_theme(self, name):
@@ -488,9 +500,7 @@ class Window(QtWidgets.QMainWindow):
             for width, alpha in layers:
                 c = QtGui.QColor(col)
                 c.setAlpha(alpha)
-                group.append(self.plot.plot(pen=pg.mkPen(c, width=width),
-                                            autoDownsample=True, downsampleMethod="peak",
-                                            clipToView=True))
+                group.append(self.plot.plot(pen=pg.mkPen(c, width=width)))
             self.curves.append(group)
         pi = self.plot.getPlotItem()
         pi.showGrid(x=True, y=True, alpha=t["grid_alpha"])
@@ -703,7 +713,8 @@ class Window(QtWidgets.QMainWindow):
         rising = self.trig_edge.currentText() == "Rising"
 
         frame, tstate = None, ""
-        if mode != "Off":
+        roll = mode == "Auto" and win > AUTO_ROLL_ABOVE_S
+        if mode != "Off" and not roll:
             min_t = t_end - post - max(win, 1.0) if mode == "Auto" else None
             i = find_trigger(data, src, level, rising, pre, post, min_t)
             if i is not None:
@@ -718,6 +729,8 @@ class Window(QtWidgets.QMainWindow):
                 tstate = "WAITING"
             else:
                 tstate = "AUTO"
+        elif roll:
+            tstate = "ROLL"
         if frame is None and not (mode == "Normal" and tstate == "WAITING"):
             lo = np.searchsorted(data[:, 0], t_end - win)
             seg = data[lo:]
@@ -731,9 +744,12 @@ class Window(QtWidgets.QMainWindow):
         x, seg, xr = frame
         if len(seg) < 2:
             return
+        step = max(1, len(x) // MAX_POINTS)           # keep drawing cheap on long windows
+        xd = x[::step]
         for k, group in enumerate(self.curves):
+            yd = seg[::step, k + 1]
             for cv in group:
-                cv.setData(x, seg[:, k + 1])
+                cv.setData(xd, yd)
         self.plot.setXRange(*xr, padding=0)
         self.update_title(win, yr, mode, src, rising, level, tstate)
 
