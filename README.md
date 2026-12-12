@@ -21,7 +21,7 @@ them over USB. A PC app shows the live waveforms, measures them, and records and
 
 | Part | Qty | Where to buy |
 |---|---|---|
-| Arduino Uno R3 (with USB-B cable) | 1 | [Arduino Store (official)](https://store.arduino.cc/products/arduino-uno-rev3) · [Amazon](https://www.amazon.com/dp/B008GRTSV6) |
+| Arduino Uno R3 (with USB-B cable) | 1 | See [Arduino Uno options](#arduino-uno-options) below |
 | CrocSee micro 3-phase AC hand generator | 1 | [Amazon](https://www.amazon.com/dp/B0722Z4PX5) |
 | 33k ohm resistor, 1/4 W | 3 | [Amazon](https://www.amazon.com/s?k=33k+ohm+resistor+1%2F4+watt) |
 | 10k ohm resistor, 1/4 W | 6 | [Amazon](https://www.amazon.com/s?k=10k+ohm+resistor+1%2F4+watt) |
@@ -31,6 +31,32 @@ them over USB. A PC app shows the live waveforms, measures them, and records and
 A 1/4 W resistor assortment kit covers both values and is usually cheaper than buying them
 separately ([Amazon](https://www.amazon.com/s?k=1%2F4+watt+resistor+assortment+kit)).
 A multimeter is handy for measuring the Uno's 5V pin to calibrate the "V ref" setting.
+
+### Arduino Uno options
+
+Any board that runs as an "Arduino Uno" in the Arduino IDE works with this project.
+
+**Genuine Arduino Uno R3**
+
+- [Arduino Store (official)](https://store.arduino.cc/products/arduino-uno-rev3)
+- [Amazon (sold by Arduino)](https://www.amazon.com/dp/B008GRTSV6)
+- [SparkFun](https://www.sparkfun.com/arduino-uno-r3.html)
+
+**Budget clones and compatibles**
+
+- [ELEGOO UNO R3 on Amazon](https://www.amazon.com/dp/B01EWOE0UU): same chips as the
+  genuine board (ATmega328P + ATmega16U2), so it behaves the same.
+- [Adafruit Metro 328](https://www.adafruit.com/product/50): Arduino-compatible, select
+  "Arduino UNO" in the IDE.
+- [Generic Uno R3 CH340 clones on Amazon](https://www.amazon.com/s?k=uno+r3+ch340): the cheapest option.
+
+Notes for clones:
+
+- Boards with a CH340 USB chip show up as `/dev/ttyUSB0` on Linux instead of `/dev/ttyACM0`.
+  The scope's port list includes both. Windows and older macOS may need the CH340 driver.
+- The Adafruit Metro 328 uses a CP2104 USB chip. Windows and macOS may need the SiLabs CP210x driver.
+- Clones' 5V rails vary more than the genuine board's. Measure the 5V pin and enter it in
+  the "V ref" box for accurate voltage readings.
 
 ## Hardware
 
