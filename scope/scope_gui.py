@@ -37,7 +37,7 @@ REC_DIR = os.environ.get("SCOPE_REC_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "recordings")   # SCOPE_REC_DIR is for tests
 NAMES = ["Phase A", "Phase B", "Phase C"]
 CHAN = ["A", "B", "C"]
-AUTO_ROLL_ABOVE_S = 2.0       # Auto trigger scrolls instead when the screen is longer than this
+TRIG_HOLD_S = 1.0             # Auto: keep showing the last trigger this long before free-running
 TIER_DOWN_MS = 24             # drop drawing quality when a frame costs more than this
 TIER_UP_MS = {1: 10.0, 2: 4.0}  # try a better tier when frames are this cheap
 MAX_POINTS = 1500             # points drawn per trace
@@ -404,6 +404,8 @@ class Window(QtWidgets.QMainWindow):
         self.core_pens = []
         self.tb_idle = None
         self.xlabel = None
+        self.last_trig_t = None
+        self.last_frame_trig = False
         self._dc, self._dt, self._dprev = [], time.time(), (0, 0, 0)
 
         # ---- row 1 controls
@@ -441,9 +443,11 @@ class Window(QtWidgets.QMainWindow):
 
         # ---- row 2: trigger
         self.trig_mode = QtWidgets.QComboBox()
-        self.trig_mode.addItems(["Off", "Auto", "Normal"])
-        self.trig_mode.setToolTip("Off: scrolling.  Auto: stable, falls back to scrolling.\n"
-                                  "Normal: stable, holds the last triggered frame.")
+        self.trig_mode.addItems(["Auto", "Normal", "Roll"])
+        self.trig_mode.setToolTip("Auto: waves held still on the trigger; free-runs on a fixed\n"
+                                  "    screen when there is no signal.\n"
+                                  "Normal: waves held still; keeps the last wave when the signal stops.\n"
+                                  "Roll: no trigger, the trace scrolls like a chart recorder.")
         self.trig_src = QtWidgets.QComboBox()
         self.trig_src.addItems(["Source A", "Source B", "Source C"])
         self.trig_edge = QtWidgets.QComboBox()
@@ -560,7 +564,7 @@ class Window(QtWidgets.QMainWindow):
             hoverPen=pg.mkPen(t["fg"], width=3))
         self.trig_line.sigPositionChangeFinished.connect(self.on_level_line)
         self.plot.addItem(self.trig_line)
-        self.trig_line.setVisible(self.trig_mode.currentText() != "Off")
+        self.trig_line.setVisible(self.trig_mode.currentText() != "Roll")
         self.overlay.setVisible(t["crt"])
         self.overlay.raise_()
         for lab, col in zip(self.readouts, t["curves"]):
@@ -585,7 +589,7 @@ class Window(QtWidgets.QMainWindow):
         self.plot.setYRange(-y, y, padding=0)
 
     def on_trig_change(self, *_):
-        self.trig_line.setVisible(self.trig_mode.currentText() != "Off")
+        self.trig_line.setVisible(self.trig_mode.currentText() != "Roll")
         self.last_frame = None
 
     def on_level_spin(self, v):
@@ -827,30 +831,40 @@ class Window(QtWidgets.QMainWindow):
         rising = self.trig_edge.currentText() == "Rising"
 
         frame, tstate = None, ""
-        roll = mode == "Auto" and win > AUTO_ROLL_ABOVE_S
-        if mode != "Off" and not roll:
-            # Auto: fall back to scrolling if no trigger in the last half screen,
-            # so the display never sits on an old frame while the generator slows down.
-            min_t = t_end - post - max(0.1, 0.5 * win) if mode == "Auto" else None
-            i = find_trigger(data, src, level, rising, pre, post, min_t)
+        if mode == "Roll":                          # chart-recorder view, scrolls on purpose
+            lo = np.searchsorted(data[:, 0], t_end - win)
+            seg = data[lo:]
+            frame = (seg[:, 0], seg, (t_end - win, t_end))
+            tstate = "ROLL"
+        else:
+            # Like a real scope: the screen axis never moves. Each refresh shows the newest
+            # captured trigger. Between triggers the last one is held.
+            i = find_trigger(data, src, level, rising, pre, post,
+                             t_end - post - TRIG_HOLD_S)
             if i is not None:
-                t0 = data[i, 0]
+                # exact crossing time between samples, so the waves don't jitter
+                va, vb = data[i - 1, src + 1], data[i, src + 1]
+                fr = (level - va) / (vb - va) if vb != va else 0.0
+                t0 = data[i - 1, 0] + fr * (data[i, 0] - data[i - 1, 0])
                 lo = np.searchsorted(data[:, 0], t0 - pre)
                 hi = np.searchsorted(data[:, 0], t0 + post, "right")
                 seg = data[lo:hi]
                 frame = (seg[:, 0] - t0, seg, (-pre, post))
                 tstate = "TRIG'D"
-            elif mode == "Normal":
-                frame = self.last_frame
-                tstate = "WAITING"
+            elif mode == "Normal" or (self.last_trig_t is not None
+                                      and time.time() - self.last_trig_t < TRIG_HOLD_S):
+                frame = self.last_frame if self.last_frame_trig else None
+                tstate = "WAITING" if mode == "Normal" else "HOLD"
             else:
+                # Auto with no trigger (generator stopped or level outside the signal):
+                # free-run sweep on the same fixed axis, so nothing scrolls.
+                lo = np.searchsorted(data[:, 0], t_end - win)
+                seg = data[lo:]
+                frame = (seg[:, 0] - (t_end - post), seg, (-pre, post))
                 tstate = "AUTO"
-        elif roll:
-            tstate = "ROLL"
-        if frame is None and not (mode == "Normal" and tstate == "WAITING"):
-            lo = np.searchsorted(data[:, 0], t_end - win)
-            seg = data[lo:]
-            frame = (seg[:, 0], seg, (t_end - win, t_end))
+            if tstate == "TRIG'D":
+                self.last_trig_t = time.time()
+        self.last_frame_trig = tstate in ("TRIG'D", "WAITING", "HOLD")
         if frame is None:                           # Normal mode, nothing triggered yet
             self.update_title(win, yr, mode, src, rising, level, tstate)
             self.update_status(tstate)
@@ -867,7 +881,7 @@ class Window(QtWidgets.QMainWindow):
             for cv in group:
                 cv.setData(xd, yd)
         self.plot.setXRange(*xr, padding=0)
-        lab = "Time from trigger (s)" if tstate == "TRIG'D" else "Time (s)"
+        lab = "Time (s)" if tstate == "ROLL" else "Time from trigger (s)"
         if lab != self.xlabel:
             self.xlabel = lab
             self.plot.getPlotItem().setLabel("bottom", lab, color=self.theme["fg"])
@@ -918,7 +932,7 @@ class Window(QtWidgets.QMainWindow):
         div = win / 10
         tdiv = f"{div * 1000:g} ms/div" if div < 1 else f"{div:g} s/div"
         txt = f"{tdiv}     {yr / 4:g} V/div"
-        if mode != "Off":
+        if mode != "Roll":
             txt += f"     TRIG {mode} {CHAN[src]} {'↑' if rising else '↓'} {level:g} V  {tstate}"
         if txt == self._title and self.last_div == (win, yr):
             return
