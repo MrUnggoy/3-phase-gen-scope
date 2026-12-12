@@ -102,8 +102,13 @@ The two 10k resistors bias each input to 2.5 V so the AC swing stays inside the 
 The 33k scales ±17 V peak down to about ±2.2 V at the pin. The generator wires go only to the three
 33k resistors. Do not connect them to Uno GND.
 
-- Schematic: [scope/wiring_diagram.png](scope/wiring_diagram.png)
-- Half-size breadboard layout: [scope/breadboard_diagram.png](scope/breadboard_diagram.png)
+### Breadboard layout
+
+![Breadboard wiring diagram](scope/breadboard_diagram.png)
+
+Channel A uses breadboard columns 2 and 6, channel B 11 and 15, channel C 20 and 24.
+The yellow jumpers bridge the centre gap. Full-size images:
+[schematic](scope/wiring_diagram.png), [breadboard](scope/breadboard_diagram.png).
 
 If you use different resistor values, update `RS` and `RBIAS_PAR` at the top of `scope/scope_gui.py`.
 
