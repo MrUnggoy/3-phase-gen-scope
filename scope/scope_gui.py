@@ -28,6 +28,7 @@ SAMPLE_RATE = 2000             # samples per second per channel (SAMPLE_US = 500
 FRAME = 9                      # 0xA5, seq, 3 x uint16 LE, xor
 
 BUF_SECONDS = 60
+DIAG_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diag.log")
 DEMO = "Demo (simulated)"
 REC_DIR = os.environ.get("SCOPE_REC_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "recordings")   # SCOPE_REC_DIR is for tests
@@ -163,11 +164,15 @@ class Source:
         self.stop = False
         self.error = None
         self.drops = 0
+        self.bad = 0
+        self.t_first = None             # wall clock when the first row arrived
 
     def push(self, rows):
         k = len(rows)
         if k == 0:
             return
+        if self.t_first is None:
+            self.t_first = time.time()
         with self.lock:
             if k > self.cap:
                 rows = rows[-self.cap:]
@@ -244,6 +249,7 @@ class SerialReader(Source):
                         idx += 1
                         i += FRAME
                     else:
+                        self.bad += 1
                         i += 1
                 del buf[:i]
                 if counts:
@@ -379,6 +385,7 @@ class Window(QtWidgets.QMainWindow):
         self.tier_t = self.last_up = 0.0
         self.up_wait, self.good_since = 4.0, None
         self.core_pens = []
+        self._dc, self._dt, self._dprev = [], time.time(), (0, 0, 0)
 
         # ---- row 1 controls
         self.port = QtWidgets.QComboBox()
@@ -711,12 +718,41 @@ class Window(QtWidgets.QMainWindow):
     def tick(self):
         try:
             t0 = time.perf_counter()
-            if self._tick():
+            drew = self._tick()
+            if drew:
                 self.plot.viewport().repaint()          # paint now so we can time it
                 self.adapt((time.perf_counter() - t0) * 1000)
+            self.diag((time.perf_counter() - t0) * 1000)
         except Exception as e:                          # never let the display die silently
             traceback.print_exc()
             self.flash(f"Display error: {e!r}", 5)
+
+    def diag(self, cost):
+        """Once a second, append a line of health numbers to diag.log."""
+        self._dc.append(cost)
+        now = time.time()
+        if now - self._dt < 1.0:
+            return
+        r = self.reader
+        line = f"{time.strftime('%H:%M:%S')} tick n={len(self._dc)} mean={np.mean(self._dc):.1f} max={max(self._dc):.1f}ms tier={self.tier} interval={self.timer.interval()}"
+        if r is not None:
+            n, d, b = r.n, r.drops, r.bad
+            pn, pd, pb = self._dprev
+            behind = (now - r.t_first) * SAMPLE_RATE - n if r.t_first else 0
+            line += f" | rx={n - pn}/s drops+={d - pd} bad+={b - pb} behind={behind:.0f}"
+            self._dprev = (n, d, b)
+            last = r.snapshot(1.0)
+            if len(last) > 10:
+                pp = np.ptp(last[:, 1:], axis=0)
+                a = analyze(last[:, 0], last[:, 1])
+                line += f" | pp={pp[0]:.1f},{pp[1]:.1f},{pp[2]:.1f}V fA={a['freq'] or 0:.1f}Hz"
+        line += f" | trig={self.trig_mode.currentText()} win={self.window_s.value()} theme={self.theme_box.currentText()}"
+        try:
+            with open(DIAG_LOG, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        self._dc, self._dt = [], now
 
     # ---- adaptive drawing quality
     # tier 0: glow + 2.2 px line, tier 1: no glow, tier 2: thin 1 px line.

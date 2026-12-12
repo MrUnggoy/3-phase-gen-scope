@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 scope/recordings/
 scope/scope.py
+scope/diag.log
