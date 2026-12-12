@@ -41,6 +41,7 @@ AUTO_ROLL_ABOVE_S = 2.0       # Auto trigger scrolls instead when the screen is 
 TIER_DOWN_MS = 24             # drop drawing quality when a frame costs more than this
 TIER_UP_MS = {1: 10.0, 2: 4.0}  # try a better tier when frames are this cheap
 MAX_POINTS = 1500             # points drawn per trace
+MIN_SIGNAL_PP = 0.5           # volts peak-to-peak below this count as no signal
 TRIG_HYST = 0.4                # volts the signal must retreat before a new trigger
 
 THEMES = {
@@ -88,7 +89,7 @@ def analyze(t, v):
         return out
     center = float(v.mean())
     out["rms"] = float(np.sqrt(np.mean((v - center) ** 2)))
-    if out["pp"] < 0.5:                       # too small to be a real signal
+    if out["pp"] < MIN_SIGNAL_PP:             # too small to be a real signal
         return out
     h = max(0.15, 0.04 * out["pp"])
     ct, idx = _crossings(t, v - center, h)
@@ -130,7 +131,10 @@ def phase_angles(an):
 
 
 def find_trigger(data, src, level, rising, pre, post, min_t=None):
-    """Index of the newest trigger crossing whose full window is already captured."""
+    """Index of the newest trigger crossing whose full window is already captured.
+
+    A crossing only counts if the signal was last beyond the hysteresis band on the
+    other side of the level, so noise right at the level cannot fire it."""
     t = data[:, 0]
     v = data[:, src + 1]
     lo = np.searchsorted(t, t[0] + pre)
@@ -140,17 +144,27 @@ def find_trigger(data, src, level, rising, pre, post, min_t=None):
     hi = np.searchsorted(t, t[-1] - post, "right")
     if hi - lo < 1:
         return None
+    span = float(np.ptp(v[lo - 1:hi]))
+    if span < MIN_SIGNAL_PP:                         # just noise: nothing to trigger on
+        return None
+    h = max(0.15, min(TRIG_HYST, 0.1 * span))
     a, b = v[lo - 1:hi - 1], v[lo:hi]
     if rising:
-        cand = np.where((a < level) & (b >= level))[0] + lo
+        cand = np.flatnonzero((a < level) & (b >= level)) + lo
     else:
-        cand = np.where((a > level) & (b <= level))[0] + lo
-    for i in cand[::-1]:
-        prev = v[max(0, i - 10):i]
-        if (rising and prev.min() < level - TRIG_HYST) or \
-           (not rising and prev.max() > level + TRIG_HYST):
-            return int(i)
-    return None
+        cand = np.flatnonzero((a > level) & (b <= level)) + lo
+    if len(cand) == 0:
+        return None
+    state = np.zeros(len(v), dtype=np.int8)
+    state[v < level - h] = -1
+    state[v > level + h] = 1
+    nz = np.flatnonzero(state)
+    j = np.searchsorted(nz, cand) - 1                 # last time beyond the band before each crossing
+    ok = j >= 0
+    armed = np.zeros(len(cand), dtype=bool)
+    armed[ok] = state[nz[j[ok]]] == (-1 if rising else 1)
+    good = cand[armed]
+    return int(good[-1]) if len(good) else None
 
 
 # ------------------------------------------------------------------ data sources
@@ -388,6 +402,8 @@ class Window(QtWidgets.QMainWindow):
         self.tier_t = self.last_up = 0.0
         self.up_wait, self.good_since = 4.0, None
         self.core_pens = []
+        self.tb_idle = None
+        self.xlabel = None
         self._dc, self._dt, self._dprev = [], time.time(), (0, 0, 0)
 
         # ---- row 1 controls
@@ -556,6 +572,7 @@ class Window(QtWidgets.QMainWindow):
         self.last_div = None
         self._title = None
         self.last_frame = None
+        self.xlabel = None
 
     # ---- helpers
     def refresh_ports(self):
@@ -812,7 +829,9 @@ class Window(QtWidgets.QMainWindow):
         frame, tstate = None, ""
         roll = mode == "Auto" and win > AUTO_ROLL_ABOVE_S
         if mode != "Off" and not roll:
-            min_t = t_end - post - max(win, 1.0) if mode == "Auto" else None
+            # Auto: fall back to scrolling if no trigger in the last half screen,
+            # so the display never sits on an old frame while the generator slows down.
+            min_t = t_end - post - max(0.1, 0.5 * win) if mode == "Auto" else None
             i = find_trigger(data, src, level, rising, pre, post, min_t)
             if i is not None:
                 t0 = data[i, 0]
@@ -848,6 +867,10 @@ class Window(QtWidgets.QMainWindow):
             for cv in group:
                 cv.setData(xd, yd)
         self.plot.setXRange(*xr, padding=0)
+        lab = "Time from trigger (s)" if tstate == "TRIG'D" else "Time (s)"
+        if lab != self.xlabel:
+            self.xlabel = lab
+            self.plot.getPlotItem().setLabel("bottom", lab, color=self.theme["fg"])
         self.update_title(win, yr, mode, src, rising, level, tstate)
 
         an = [analyze(x, seg[:, k + 1]) for k in range(3)]
@@ -875,7 +898,14 @@ class Window(QtWidgets.QMainWindow):
         seg = data[lo:]
         f = analyze(seg[:, 0], seg[:, self.trig_src.currentIndex() + 1])["freq"]
         if not f:
-            return win                                   # not spinning: keep the current width
+            if self.tb_idle is None:
+                self.tb_idle = time.time()
+            elif time.time() - self.tb_idle > 1.5 and win != 1.0:
+                self.window_s.setValue(1.0)              # stopped: back to a 1 s screen
+                self.last_frame = None
+                return 1.0
+            return win
+        self.tb_idle = None
         if win in TB_STEPS and TB_KEEP[0] <= f * win <= TB_KEEP[1]:
             return win
         new = next((w for w in TB_STEPS if f * w >= TB_TARGET_CYCLES), TB_STEPS[-1])
